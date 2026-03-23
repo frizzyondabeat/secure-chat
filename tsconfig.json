@@ -28,13 +28,11 @@
         "./src/*"
       ]
     },
-    "types": [
-      "node",
-      "express"
-    ]
+    "types": []
   },
   "include": [
-    "src",
-    "api"
+    "client/src",
+    "server/src",
+    "shared"
   ]
 }

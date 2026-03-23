@@ -1,133 +1,257 @@
-import { useEffect, useState, useRef } from 'react';
-import { useParams } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
-import { api } from '@/lib/axios';
-import { QUERY_KEYS } from '@/lib/query-keys';
-import { socket } from '@/lib/socket';
-import { useAuthStore } from '@/store/auth.store';
-import { toBase64 } from '@/crypto/base64';
+import { useEffect, useState, useRef } from "react";
+import { useParams } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
+import { api } from "@/lib/axios";
+import { QUERY_KEYS } from "@/lib/query-keys";
+import { socket } from "@/lib/socket";
+import { useAuthStore } from "@/store/auth.store";
+import { db } from "@/db/db";
+import {
+  decryptMessageForConversation,
+  encryptMessageForConversation,
+} from "@/crypto/e2ee";
 
 export default function ChatRoom() {
   const { conversationId } = useParams();
-  const [input, setInput] = useState('');
+  const cid = conversationId ?? "";
+  const [input, setInput] = useState("");
   const [isRemoteTyping, setIsRemoteTyping] = useState(false);
   const typingTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const user = useAuthStore((s) => s.user);
 
-  const { data: messages = [], refetch } = useQuery({
-    queryKey: QUERY_KEYS.MESSAGES(conversationId!),
+  const { data: conversation } = useQuery({
+    queryKey: QUERY_KEYS.CONVERSATION(cid),
     queryFn: async () => {
-      const { data } = await api.get(`/messages/${conversationId}`);
-      // In a real app, we'd decrypt these messages here using the local Double Ratchet state
-      return data.messages.reverse();
+      const { data } = await api.get(`/conversations/${cid}`);
+      return data;
     },
-    enabled: !!conversationId
+    enabled: !!cid,
+  });
+
+  const { data: messages = [], refetch } = useQuery({
+    queryKey: QUERY_KEYS.MESSAGES(cid),
+    queryFn: async () => {
+      const { data } = await api.get(`/messages/${cid}`);
+      const asc = (data.messages as any[]).slice().reverse();
+
+      if (!user?.id) return asc;
+
+      const out: any[] = [];
+      for (const msg of asc) {
+        const rawCiphertext: string = msg.ciphertext;
+
+        if (
+          typeof rawCiphertext === "string" &&
+          rawCiphertext.startsWith("encrypted(")
+        ) {
+          const match = rawCiphertext.match(/^encrypted\((.*)\)$/);
+          const plaintext = match ? match[1] : "[Legacy message]";
+          await db.messages.put({
+            conversationId: cid,
+            messageId: msg.id,
+            senderId: msg.senderId,
+            plaintext,
+            timestamp: new Date(msg.timestamp).getTime(),
+            status: msg.status,
+          } as any);
+          out.push({
+            ...msg,
+            plaintext,
+          });
+          continue;
+        }
+
+        if (
+          typeof rawCiphertext === "string" &&
+          !rawCiphertext.startsWith("dr1:") &&
+          !rawCiphertext.trim().startsWith("{")
+        ) {
+          const plaintext = "[Unsupported ciphertext]";
+          await db.messages.put({
+            conversationId: cid,
+            messageId: msg.id,
+            senderId: msg.senderId,
+            plaintext,
+            timestamp: new Date(msg.timestamp).getTime(),
+            status: msg.status,
+          } as any);
+          out.push({
+            ...msg,
+            plaintext,
+          });
+          continue;
+        }
+
+        const cached = await db.messages
+          .where("messageId")
+          .equals(msg.id)
+          .first();
+
+        if (cached) {
+          out.push({
+            ...msg,
+            plaintext: cached.plaintext,
+          });
+          continue;
+        }
+
+        try {
+          const plaintext = await decryptMessageForConversation({
+            conversationId: cid,
+            myUserId: user.id,
+            senderId: msg.senderId,
+            ciphertext: rawCiphertext,
+          });
+
+          await db.messages.put({
+            conversationId: cid,
+            messageId: msg.id,
+            senderId: msg.senderId,
+            plaintext,
+            timestamp: new Date(msg.timestamp).getTime(),
+            status: msg.status,
+          } as any);
+
+          out.push({
+            ...msg,
+            plaintext,
+          });
+        } catch (e: any) {
+          const reason = typeof e?.message === "string" ? e.message : "";
+          const plaintext =
+            reason.includes("Missing prekey data") ||
+            reason.includes("Session missing")
+              ? "[Cannot decrypt old messages. Send a new message to re-establish E2EE.]"
+              : "[Unable to decrypt]";
+
+          out.push({
+            ...msg,
+            plaintext,
+          });
+        }
+      }
+
+      return out;
+    },
+    enabled: !!cid,
   });
 
   useEffect(() => {
-    if (!conversationId) return;
+    if (!cid) return;
 
     const handleReceiveMessage = (msg: any) => {
-      if (msg.conversationId === conversationId) {
+      if (msg.conversationId === cid) {
         setIsRemoteTyping(false);
         refetch();
       }
     };
 
     const handleTyping = (data: any) => {
-      if (data.conversationId === conversationId && data.userId !== user?.id) {
+      if (data.conversationId === cid && data.userId !== user?.id) {
         setIsRemoteTyping(data.isTyping);
       }
     };
 
-    socket.on('receiveMessage', handleReceiveMessage);
-    socket.on('typing', handleTyping);
-    
+    socket.on("receiveMessage", handleReceiveMessage);
+    socket.on("typing", handleTyping);
+
     // Mark as read when entering room
-    api.post(`/messages/${conversationId}/read`).catch(console.error);
+    api.post(`/messages/${cid}/read`).catch(console.error);
 
     return () => {
-      socket.off('receiveMessage', handleReceiveMessage);
-      socket.off('typing', handleTyping);
+      socket.off("receiveMessage", handleReceiveMessage);
+      socket.off("typing", handleTyping);
     };
-  }, [conversationId, refetch, user?.id]);
+  }, [cid, refetch, user?.id]);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setInput(e.target.value);
-    
-    if (!conversationId) return;
-    
-    socket.emit('typing', { conversationId, isTyping: true });
+
+    if (!cid) return;
+
+    socket.emit("typing", { conversationId: cid, isTyping: true });
 
     if (typingTimeoutRef.current) {
       clearTimeout(typingTimeoutRef.current);
     }
-    
+
     typingTimeoutRef.current = setTimeout(() => {
-      socket.emit('typing', { conversationId, isTyping: false });
+      socket.emit("typing", { conversationId: cid, isTyping: false });
     }, 2000);
   };
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!input.trim() || !conversationId) return;
+    if (!input.trim() || !cid) return;
+    if (!user?.id) return;
+    const recipientId = conversation?.participant?.id;
+    if (!recipientId) return;
 
-    // Simulate encryption by generating random bytes
-    // In a real app, this would use `ratchetEncrypt` with the session state
-    const mockCiphertextBytes = new Uint8Array(32);
-    crypto.getRandomValues(mockCiphertextBytes);
-    const simulatedCiphertext = toBase64(mockCiphertextBytes);
-    
-    // We append the original input ONLY for local UI demonstration purposes
-    // A real app would NEVER send the plaintext over the network
-    const ciphertext = `encrypted(${input})::${simulatedCiphertext}`; 
-    
+    const plaintextToStore = input;
+
+    const ciphertext = await encryptMessageForConversation({
+      conversationId: cid,
+      senderId: user.id,
+      recipientId,
+      plaintext: input,
+    });
+
     const payload = {
-      conversationId,
+      conversationId: cid,
       ciphertext,
-      timestamp: Date.now()
+      timestamp: Date.now(),
     };
 
-    socket.emit('sendMessage', payload, (response: any) => {
+    socket.emit("sendMessage", payload, (response: any) => {
       if (response && response.success) {
+        if (response.messageId) {
+          db.messages.put({
+            conversationId: cid,
+            messageId: response.messageId,
+            senderId: user.id,
+            plaintext: plaintextToStore,
+            timestamp: Date.now(),
+            status: "sent",
+          } as any);
+        }
         refetch();
       }
     });
-    
-    setInput('');
-    socket.emit('typing', { conversationId, isTyping: false });
+
+    setInput("");
+    socket.emit("typing", { conversationId: cid, isTyping: false });
     if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
   };
 
   return (
     <div className="flex flex-col h-full">
       <div className="p-4 border-b border-zinc-200 bg-white shadow-sm z-10">
-        <h3 className="font-medium">Conversation</h3>
+        <h3 className="font-medium">
+          {conversation?.participant?.username || "Conversation"}
+        </h3>
       </div>
-      
+
       <div className="flex-1 overflow-y-auto p-4 space-y-4 bg-zinc-50">
         {messages.map((msg: any) => {
           const isMine = msg.senderId === user?.id;
-          
-          let displayText = msg.ciphertext;
-          if (msg.ciphertext.startsWith('encrypted(')) {
-            // Extract the original message hidden in the mock format
-            const match = msg.ciphertext.match(/^encrypted\((.*?)\)::/);
-            if (match) {
-              displayText = match[1];
-            } else if (msg.ciphertext.endsWith(')')) {
-              // Fallback for old mock format before we added random bytes
-              displayText = msg.ciphertext.slice(10, -1);
-            }
-          }
-            
+          const displayText = msg.plaintext ?? "[Encrypted]";
+
           return (
-            <div key={msg.id} className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}>
-              <div className={`max-w-[70%] rounded-lg p-3 ${
-                isMine ? 'bg-blue-600 text-white rounded-br-none' : 'bg-white border border-zinc-200 rounded-bl-none'
-              }`}>
+            <div
+              key={msg.id}
+              className={`flex ${isMine ? "justify-end" : "justify-start"}`}
+            >
+              <div
+                className={`max-w-[70%] rounded-lg p-3 ${
+                  isMine
+                    ? "bg-blue-600 text-white rounded-br-none"
+                    : "bg-white border border-zinc-200 rounded-bl-none"
+                }`}
+              >
                 <p className="text-sm break-words">{displayText}</p>
-                <span className={`text-[10px] mt-1 block ${isMine ? 'text-blue-100' : 'text-zinc-400'}`}>
+                <span
+                  className={`text-[10px] mt-1 block ${isMine ? "text-blue-100" : "text-zinc-400"}`}
+                >
                   {new Date(msg.timestamp).toLocaleTimeString()}
                 </span>
               </div>
@@ -147,14 +271,14 @@ export default function ChatRoom() {
 
       <div className="p-4 bg-white border-t border-zinc-200">
         <form onSubmit={handleSend} className="flex gap-2">
-          <input 
-            type="text" 
+          <input
+            type="text"
             value={input}
             onChange={handleInputChange}
             className="flex-1 border border-zinc-300 rounded-full px-4 py-2 focus:outline-none focus:border-blue-500"
             placeholder="Type a secure message..."
           />
-          <button 
+          <button
             type="submit"
             className="bg-blue-600 text-white rounded-full px-6 py-2 font-medium hover:bg-blue-700 transition-colors"
           >

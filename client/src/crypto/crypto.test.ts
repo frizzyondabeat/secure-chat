@@ -1,20 +1,56 @@
-import { describe, it, expect, beforeAll } from 'vitest';
-import { 
-  initCrypto, 
-  generateIdentityKeyPair, 
-  generateCurveKeyPair, 
-  x3dhSender, 
-  x3dhReceiver 
-} from './x3dh';
-import { initRatchetSender, initRatchetReceiver, ratchetEncrypt, ratchetDecrypt, initRatchetCrypto } from './ratchet';
+import { describe, it, expect, beforeAll } from "vitest";
+import {
+  initCrypto,
+  generateIdentityKeyPair,
+  generateCurveKeyPair,
+  x3dhSender,
+  x3dhReceiver,
+} from "@/crypto/x3dh";
+import {
+  initRatchetCrypto,
+  ratchetDecryptHE,
+  ratchetEncryptHE,
+  ratchetInitAliceHE,
+  ratchetInitBobHE,
+  type SkippedKeyStore,
+} from "@/crypto/ratchet";
 
-describe('Crypto Module', () => {
+function makeStore(): SkippedKeyStore {
+  const map = new Map<string, Uint8Array>();
+  return {
+    async count() {
+      return map.size;
+    },
+    async put(conversationId, hk, n, mk) {
+      map.set(
+        `${conversationId}:${Buffer.from(hk).toString("base64")}:${n}`,
+        mk,
+      );
+    },
+    async take(conversationId, hk, n) {
+      const k = `${conversationId}:${Buffer.from(hk).toString("base64")}:${n}`;
+      const mk = map.get(k) ?? null;
+      if (mk) map.delete(k);
+      return mk;
+    },
+    async listHeaderKeys(conversationId) {
+      const uniq = new Set<string>();
+      for (const k of map.keys()) {
+        const [cid, hk] = k.split(":");
+        if (cid === conversationId) uniq.add(hk);
+      }
+      return [...uniq].map((s) => Uint8Array.from(Buffer.from(s, "base64")));
+    },
+  };
+}
+
+describe("Crypto Module", () => {
   beforeAll(async () => {
     await initCrypto();
     await initRatchetCrypto();
   });
 
-  it('should complete X3DH key agreement and derive same master secret', () => {
+  it("should complete X3DH key agreement and derive same master secret", () => {
     // Receiver keys
     const recipientIK = generateIdentityKeyPair();
     const recipientSPK = generateCurveKeyPair();
@@ -28,7 +64,7 @@ describe('Crypto Module', () => {
       senderIK,
       recipientIK.publicKey,
       recipientSPK.publicKey,
-      recipientOPK.publicKey
+      recipientOPK.publicKey,
     );
 
     // Receiver performs X3DH
@@ -37,14 +73,15 @@ describe('Crypto Module', () => {
       recipientSPK,
       senderIK.publicKey,
       senderEK.publicKey,
-      recipientOPK
+      recipientOPK,
     );
 
     expect(senderSecret).toEqual(receiverSecret);
   });
 
-  it('should perform Double Ratchet encryption and decryption', () => {
-    // 1. Initial X3DH to get shared secret
+  it("should perform Double Ratchet encryption and decryption", () => {
+    const store = makeStore();
+
     const recipientIK = generateIdentityKeyPair();
     const recipientSPK = generateCurveKeyPair();
     const senderIK = generateIdentityKeyPair();
@@ -52,29 +89,50 @@ describe('Crypto Module', () => {
     const { masterSecret: senderSecret, senderEK } = x3dhSender(
       senderIK,
       recipientIK.publicKey,
-      recipientSPK.publicKey
+      recipientSPK.publicKey,
     );
 
     const { masterSecret: receiverSecret } = x3dhReceiver(
       recipientIK,
       recipientSPK,
       senderIK.publicKey,
-      senderEK.publicKey
+      senderEK.publicKey,
     );
 
-    // 2. Init Ratchet
-    const senderState = initRatchetSender(senderSecret, recipientSPK.publicKey);
-    const receiverState = initRatchetReceiver(receiverSecret, recipientSPK);
+    const sharedHka = new Uint8Array(32);
+    const sharedNhkb = new Uint8Array(32);
+    crypto.getRandomValues(sharedHka);
+    crypto.getRandomValues(sharedNhkb);
 
-    // 3. Encrypt message from Sender
-    const plaintext = new TextEncoder().encode('Hello, World!');
-    const ad = new Uint8Array();
-    const { header, ciphertext, nonce } = ratchetEncrypt(senderState, plaintext, ad);
+    const senderState = ratchetInitAliceHE(
+      senderSecret,
+      recipientSPK.publicKey,
+      sharedHka,
+      sharedNhkb,
+    );
+    const receiverState = ratchetInitBobHE(
+      receiverSecret,
+      recipientSPK,
+      sharedHka,
+      sharedNhkb,
+    );
 
-    // 4. Decrypt message at Receiver
-    const decrypted = ratchetDecrypt(receiverState, header, ciphertext, nonce, ad);
-    const decryptedText = new TextDecoder().decode(decrypted);
+    const plaintext = new TextEncoder().encode("Hello, World!");
+    const ad = new TextEncoder().encode("ad");
+    const enc = ratchetEncryptHE(senderState, plaintext, ad);
 
-    expect(decryptedText).toBe('Hello, World!');
+    return ratchetDecryptHE(
+      "conv",
+      receiverState,
+      enc.encHeader,
+      enc.bodyCiphertext,
+      enc.bodyNonce,
+      ad,
+      store,
+      1000,
+    ).then((decrypted) => {
+      const decryptedText = new TextDecoder().decode(decrypted);
+      expect(decryptedText).toBe("Hello, World!");
+    });
   });
 });

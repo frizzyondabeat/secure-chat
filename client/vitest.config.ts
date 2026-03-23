@@ -1,21 +1,14 @@
-import { defineConfig } from 'vitest/config';
-import path from 'path';
-import { createRequire } from 'module';
-
-const require = createRequire(import.meta.url);
+import { defineConfig } from "vitest/config";
+import path from "path";
 
 export default defineConfig({
-  test: {
-    globals: true,
-    environment: 'node',
+  resolve: {
     alias: {
-      '@': path.resolve(__dirname, './src'),
-      'libsodium-wrappers': require.resolve('libsodium-wrappers')
+      "@": path.resolve(__dirname, "./src"),
     },
-    server: {
-      deps: {
-        inline: [/libsodium/]
-      }
-    }
+  },
+  test: {
+    environment: "node",
+    setupFiles: ["./src/test/setup.ts"],
   },
 });

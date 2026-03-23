@@ -1,4 +1,4 @@
-import Dexie, { Table } from 'dexie';
+import Dexie, { Table } from "dexie";
 
 export interface IdentityKeyRecord {
   id?: number;
@@ -60,7 +60,7 @@ export interface MessageRecord {
   senderId: string;
   plaintext: string;
   timestamp: number;
-  status: 'pending' | 'sent' | 'delivered' | 'read';
+  status: "pending" | "sent" | "delivered" | "read";
 }
 
 export class AppDB extends Dexie {
@@ -72,14 +72,23 @@ export class AppDB extends Dexie {
   messages!: Table<MessageRecord>;
 
   constructor() {
-    super('SignalDB');
+    super("SignalDB");
     this.version(1).stores({
-      identityKeys: '++id, userId',
-      preKeys: '++id, keyId, used',
-      signedPreKeys: '++id, keyId, createdAt',
-      sessions: '&conversationId, updatedAt',
-      skippedKeys: '[conversationId+ratchetKey+messageIndex]',
-      messages: '++id, conversationId, timestamp, status',
+      identityKeys: "++id, userId",
+      preKeys: "++id, keyId, used",
+      signedPreKeys: "++id, keyId, createdAt",
+      sessions: "&conversationId, updatedAt",
+      skippedKeys: "[conversationId+ratchetKey+messageIndex]",
+      messages: "++id, conversationId, timestamp, status",
+    });
+
+    this.version(2).stores({
+      identityKeys: "++id, userId",
+      preKeys: "++id, keyId, used",
+      signedPreKeys: "++id, keyId, createdAt",
+      sessions: "&conversationId, updatedAt",
+      skippedKeys: "[conversationId+ratchetKey+messageIndex]",
+      messages: "++id, &messageId, conversationId, timestamp, status",
     });
   }
 }
