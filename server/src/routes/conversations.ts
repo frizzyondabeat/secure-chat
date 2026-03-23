@@ -1,0 +1,129 @@
+import { Router } from 'express';
+import { prisma } from '../prisma';
+import { requireAuth } from '../middleware/auth';
+
+export const conversationsRouter = Router();
+
+conversationsRouter.get('/', requireAuth, async (req, res) => {
+  try {
+    const userId = (req as any).user.id;
+    
+    const participations = await prisma.conversationParticipant.findMany({
+      where: { userId },
+      include: {
+        conversation: {
+          include: {
+            participants: {
+              where: { userId: { not: userId } },
+              include: { user: true }
+            },
+            messages: {
+              orderBy: { timestamp: 'desc' },
+              take: 1
+            }
+          }
+        }
+      }
+    });
+
+    const conversations = await Promise.all(participations.map(async (p) => {
+      const otherParticipant = p.conversation.participants[0]?.user;
+      const lastMessage = p.conversation.messages[0];
+      
+      const unreadCount = await prisma.message.count({
+        where: {
+          conversationId: p.conversationId,
+          senderId: { not: userId },
+          status: { not: 'read' }
+        }
+      });
+
+      return {
+        id: p.conversationId,
+        participant: otherParticipant ? {
+          id: otherParticipant.id,
+          username: otherParticipant.username
+        } : null,
+        lastMessage: lastMessage ? {
+          ciphertext: lastMessage.ciphertext,
+          timestamp: lastMessage.timestamp,
+          senderId: lastMessage.senderId
+        } : undefined,
+        unreadCount
+      };
+    }));
+
+    res.json({ conversations });
+  } catch (err) {
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+conversationsRouter.post('/', requireAuth, async (req, res) => {
+  try {
+    const userId = (req as any).user.id;
+    const { participantId } = req.body;
+
+    if (!participantId) {
+      return res.status(400).json({ error: 'participantId required' });
+    }
+
+    // Check if conversation already exists
+    const existingConvos = await prisma.conversation.findMany({
+      where: {
+        AND: [
+          { participants: { some: { userId } } },
+          { participants: { some: { userId: participantId } } }
+        ]
+      }
+    });
+
+    if (existingConvos.length > 0) {
+      return res.json({ conversationId: existingConvos[0].id });
+    }
+
+    const conversation = await prisma.conversation.create({
+      data: {
+        participants: {
+          create: [
+            { userId },
+            { userId: participantId }
+          ]
+        }
+      }
+    });
+
+    res.json({ conversationId: conversation.id });
+  } catch (err) {
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+export const usersRouter = Router();
+
+usersRouter.get('/search', requireAuth, async (req, res) => {
+  try {
+    const q = req.query.q as string;
+    if (!q || q.length < 3) {
+      return res.json({ users: [] });
+    }
+
+    const users = await prisma.user.findMany({
+      where: {
+        username: {
+          contains: q,
+          mode: 'insensitive'
+        }
+      },
+      take: 10,
+      select: {
+        id: true,
+        username: true
+      }
+    });
+
+    res.json({ users });
+  } catch (err) {
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});

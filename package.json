@@ -1,0 +1,12 @@
+{
+  "name": "e2e_x3dh",
+  "private": true,
+  "scripts": {
+    "dev": "concurrently \"pnpm -F @e2e-x3dh/server dev\" \"pnpm -F @e2e-x3dh/client dev\"",
+    "build": "pnpm -r build",
+    "lint": "pnpm -r lint"
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  }
+}

@@ -1,0 +1,101 @@
+generator client {
+
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id                    String                    @id @default(uuid()) @db.Uuid
+  username              String                    @unique @db.VarChar(50)
+  passwordHash          String                    @map("password_hash") @db.VarChar(255)
+  createdAt             DateTime                  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt             DateTime                  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+  messages              Message[]
+  identityKey           IdentityKey?
+  signedPreKey          SignedPreKey?
+  oneTimePreKeys        OneTimePreKey[]
+  participantIn         ConversationParticipant[]
+
+  @@map("users")
+}
+
+model Conversation {
+  id           String                    @id @default(uuid()) @db.Uuid
+  createdAt    DateTime                  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt    DateTime                  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+  messages     Message[]
+  participants ConversationParticipant[]
+
+  @@map("conversations")
+}
+
+model ConversationParticipant {
+  conversationId String       @map("conversation_id") @db.Uuid
+  userId         String       @map("user_id") @db.Uuid
+  joinedAt       DateTime     @default(now()) @map("joined_at") @db.Timestamptz
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([conversationId, userId])
+  @@index([userId])
+  @@map("conversation_participants")
+}
+
+model Message {
+  id             String       @id @default(uuid()) @db.Uuid
+  conversationId String       @map("conversation_id") @db.Uuid
+  senderId       String       @map("sender_id") @db.Uuid
+  ciphertext     String       @db.Text
+  timestamp      DateTime     @default(now()) @db.Timestamptz
+  status         String       @default("sent") @db.VarChar(20) // sent, delivered, read
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sender         User         @relation(fields: [senderId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, timestamp(sort: Desc)])
+  @@index([senderId])
+  @@map("messages")
+}
+
+model IdentityKey {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @unique @map("user_id") @db.Uuid
+  publicKey String   @map("public_key") @db.Text
+  keyId     Int      @map("key_id")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("identity_keys")
+}
+
+model SignedPreKey {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @unique @map("user_id") @db.Uuid
+  publicKey String   @map("public_key") @db.Text
+  signature String   @db.Text
+  keyId     Int      @map("key_id")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("signed_pre_keys")
+}
+
+model OneTimePreKey {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  publicKey String   @map("public_key") @db.Text
+  keyId     Int      @map("key_id")
+  used      Boolean  @default(false)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([keyId, userId])
+  @@index([userId, used])
+  @@map("one_time_pre_keys")
+}
