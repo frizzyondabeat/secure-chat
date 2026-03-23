@@ -60,7 +60,7 @@ export interface MessageRecord {
   senderId: string;
   plaintext: string;
   timestamp: number;
-  status: "pending" | "sent" | "delivered" | "read";
+  status: "pending" | "sending" | "sent" | "delivered" | "read" | "error";
 }
 
 export class AppDB extends Dexie {

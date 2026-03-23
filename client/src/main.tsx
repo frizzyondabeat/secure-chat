@@ -1,7 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
-import "./index.css";
+import "./styles/globals.css";
 import { initCrypto } from "./crypto/x3dh";
 
 initCrypto().then(() => {
