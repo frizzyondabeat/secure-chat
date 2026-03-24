@@ -4,6 +4,40 @@ import { requireAuth } from '../middleware/auth';
 
 export const messagesRouter = Router();
 
+// IMPORTANT: Static routes must come BEFORE dynamic routes
+// Otherwise /missed would be matched by /:conversationId
+
+messagesRouter.get('/missed', requireAuth, async (req, res) => {
+  try {
+    const userId = (req as any).user.id;
+
+    const messages = await prisma.message.findMany({
+      where: {
+        status: { in: ['sent', 'delivered'] },
+        conversation: {
+          participants: {
+            some: { userId }
+          }
+        },
+        senderId: { not: userId }
+      },
+      orderBy: { timestamp: 'asc' }
+    });
+
+    res.json({
+      messages: messages.map(m => ({
+        id: m.id,
+        conversationId: m.conversationId,
+        senderId: m.senderId,
+        ciphertext: m.ciphertext,
+        timestamp: m.timestamp
+      }))
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
 messagesRouter.get('/:conversationId', requireAuth, async (req, res) => {
   try {
     const conversationId = req.params.conversationId;
@@ -56,37 +90,6 @@ messagesRouter.get('/:conversationId', requireAuth, async (req, res) => {
         status: m.status
       })),
       oldestMessageId: messages.length === limit ? oldestMessage?.id : undefined
-    });
-  } catch (err) {
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-messagesRouter.get('/missed', requireAuth, async (req, res) => {
-  try {
-    const userId = (req as any).user.id;
-
-    const messages = await prisma.message.findMany({
-      where: {
-        status: 'delivered', // Assume delivered means reached server but not read
-        conversation: {
-          participants: {
-            some: { userId }
-          }
-        },
-        senderId: { not: userId }
-      },
-      orderBy: { timestamp: 'asc' }
-    });
-
-    res.json({
-      messages: messages.map(m => ({
-        id: m.id,
-        conversationId: m.conversationId,
-        senderId: m.senderId,
-        ciphertext: m.ciphertext,
-        timestamp: m.timestamp
-      }))
     });
   } catch (err) {
     res.status(500).json({ error: 'Internal server error' });

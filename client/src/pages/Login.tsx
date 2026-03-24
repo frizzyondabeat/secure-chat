@@ -2,11 +2,24 @@ import { useState } from "react";
 import { useNavigate, Link } from "react-router-dom";
 import { api } from "@/lib/axios";
 import { useAuthStore } from "@/store/auth.store";
+import { db } from "@/db/db";
+import {
+  generateIdentityKeyPair,
+  generateCurveKeyPair,
+  sign,
+} from "@/crypto/x3dh";
+import { toBase64 } from "@/crypto/base64";
+import { clearAllSessions } from "@/crypto/e2ee";
 import { Shield } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { motion } from "motion/react";
 import { pageVariants } from "@/lib/motion-variants";
+
+// Simple mock for password-based encryption of keys
+async function encryptPrivateKey(privateKey: Uint8Array, _password: string) {
+  return privateKey;
+}
 
 export default function Login() {
   const [username, setUsername] = useState("");
@@ -23,11 +36,94 @@ export default function Login() {
     setIsLoading(true);
     try {
       const { data } = await api.post("/auth/login", { username, password });
+
+      const userId = data.user.id;
+      const existingKey = await db.identityKeys
+        .where("userId")
+        .equals(userId)
+        .first();
+
+      if (!existingKey) {
+        // Missing keys in local storage (e.g. wiped browser or new device). Generate new ones.
+        // Clear old sessions since they're invalid with new keys, but KEEP message cache
+        // The message cache contains plaintext that was already decrypted - this is still valid
+        console.log("Regenerating keys - clearing old sessions (keeping message cache)");
+        await clearAllSessions();
+        
+        const ik = generateIdentityKeyPair();
+        const spk = generateCurveKeyPair();
+        const signature = sign(ik.privateKey, spk.publicKey);
+
+        const opks = Array.from({ length: 100 }).map((_, i) => {
+          const kp = generateCurveKeyPair();
+          return { keyId: i + 1, kp };
+        });
+
+        const payload = {
+          identityKey: {
+            publicKey: toBase64(ik.publicKey),
+            keyId: 1,
+          },
+          signedPreKey: {
+            publicKey: toBase64(spk.publicKey),
+            signature: toBase64(signature),
+            keyId: 1,
+          },
+          oneTimePreKeys: opks.map((o) => ({
+            publicKey: toBase64(o.kp.publicKey),
+            keyId: o.keyId,
+          })),
+        };
+
+        // Temporarily set the access token so api instance can use it for the upload request
+        useAuthStore.getState().setAccessToken(data.accessToken);
+        await api.post("/keys/upload-identity", payload);
+
+        await db.transaction(
+          "rw",
+          [db.identityKeys, db.preKeys, db.signedPreKeys],
+          async () => {
+            await db.identityKeys.put({
+              userId,
+              keyPair: {
+                publicKey: ik.publicKey,
+                privateKey: await encryptPrivateKey(ik.privateKey, password),
+              },
+            });
+
+            await db.signedPreKeys.put({
+              keyId: 1,
+              keyPair: {
+                publicKey: spk.publicKey,
+                privateKey: await encryptPrivateKey(spk.privateKey, password),
+              },
+              signature,
+              createdAt: Date.now(),
+            });
+
+            for (const opk of opks) {
+              await db.preKeys.put({
+                keyId: opk.keyId,
+                keyPair: {
+                  publicKey: opk.kp.publicKey,
+                  privateKey: await encryptPrivateKey(
+                    opk.kp.privateKey,
+                    password,
+                  ),
+                },
+                used: false,
+              });
+            }
+          },
+        );
+      }
+
       setAuth(data.accessToken);
       setUser(data.user);
       navigate("/");
-    } catch (err) {
-      setError("Invalid credentials");
+    } catch (err: any) {
+      console.error(err);
+      setError(err.response?.data?.error || "Invalid credentials");
     } finally {
       setIsLoading(false);
     }

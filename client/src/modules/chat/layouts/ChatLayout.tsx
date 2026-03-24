@@ -8,11 +8,12 @@ import {
 } from "react-router-dom";
 import { useAuthStore } from "@/store/auth.store";
 import { socket } from "@/lib/socket";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/axios";
 import { QUERY_KEYS } from "@/lib/query-keys";
 import { initCrypto } from "@/crypto/x3dh";
 import { initRatchetCrypto } from "@/crypto/ratchet";
+import { db } from "@/db/db";
 import { motion, AnimatePresence } from "motion/react";
 import { Shield, Plus, LogOut, Menu, Search, Moon, Sun } from "lucide-react";
 import {
@@ -38,18 +39,26 @@ import {
   pageVariants,
 } from "@/lib/motion-variants";
 
+import { NewChatModal } from "@/components/NewChatModal";
+
 export default function ChatLayout() {
   const logout = useAuthStore((s) => s.logout);
   const navigate = useNavigate();
   const location = useLocation();
   const { conversationId } = useParams();
+  const queryClient = useQueryClient();
 
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [isMobileOpen, setIsMobileOpen] = useState(false);
+  const [isNewChatModalOpen, setIsNewChatModalOpen] = useState(false);
   const [isDarkMode, setIsDarkMode] = useState(() =>
     document.documentElement.classList.contains("dark"),
   );
+  const [lastMessagePreviews, setLastMessagePreviews] = useState<
+    Record<string, string>
+  >({});
+  const [onlineUsers, setOnlineUsers] = useState<Set<string>>(new Set());
 
   useEffect(() => {
     if (isDarkMode) {
@@ -62,10 +71,42 @@ export default function ChatLayout() {
   useEffect(() => {
     Promise.all([initCrypto(), initRatchetCrypto()]).catch(console.error);
     socket.connect();
+
+    // Listen for new messages to refresh conversations list
+    const handleReceiveMessage = () => {
+      queryClient.invalidateQueries({ queryKey: QUERY_KEYS.CONVERSATIONS });
+    };
+
+    // Handle online status updates
+    const handleOnlineUsers = (data: { userIds: string[] }) => {
+      setOnlineUsers(new Set(data.userIds));
+    };
+
+    const handleUserOnline = (data: { userId: string }) => {
+      setOnlineUsers((prev) => new Set([...prev, data.userId]));
+    };
+
+    const handleUserOffline = (data: { userId: string }) => {
+      setOnlineUsers((prev) => {
+        const next = new Set(prev);
+        next.delete(data.userId);
+        return next;
+      });
+    };
+
+    socket.on("receiveMessage", handleReceiveMessage);
+    socket.on("onlineUsers", handleOnlineUsers);
+    socket.on("userOnline", handleUserOnline);
+    socket.on("userOffline", handleUserOffline);
+
     return () => {
+      socket.off("receiveMessage", handleReceiveMessage);
+      socket.off("onlineUsers", handleOnlineUsers);
+      socket.off("userOnline", handleUserOnline);
+      socket.off("userOffline", handleUserOffline);
       socket.disconnect();
     };
-  }, []);
+  }, [queryClient]);
 
   const { data: conversationsData, isLoading } = useQuery({
     queryKey: QUERY_KEYS.CONVERSATIONS,
@@ -75,33 +116,67 @@ export default function ChatLayout() {
     },
   });
 
-  const handleLogout = () => {
-    logout();
+  const { data: availableUsers } = useQuery({
+    queryKey: ["users", "search", ""],
+    queryFn: async () => {
+      const { data } = await api.get("/users/search");
+      return data.users.map((u: any) => ({ id: u.id, name: u.username }));
+    },
+    enabled: isNewChatModalOpen,
+  });
+
+  // Fetch decrypted last message previews from local cache
+  useEffect(() => {
+    async function fetchPreviews() {
+      if (!conversationsData) return;
+
+      const previews: Record<string, string> = {};
+
+      for (const conv of conversationsData) {
+        if (conv.lastMessage) {
+          // Try to get the decrypted message from local cache
+          const cachedMessages = await db.messages
+            .where("conversationId")
+            .equals(conv.id)
+            .reverse()
+            .sortBy("timestamp");
+
+          const lastCached = cachedMessages[0];
+          if (lastCached?.plaintext && !lastCached.plaintext.startsWith("[")) {
+            // Truncate long messages for preview
+            const preview =
+              lastCached.plaintext.length > 30
+                ? lastCached.plaintext.substring(0, 30) + "..."
+                : lastCached.plaintext;
+            previews[conv.id] = preview;
+          }
+        }
+      }
+
+      setLastMessagePreviews(previews);
+    }
+
+    fetchPreviews();
+  }, [conversationsData]);
+
+  const handleLogout = async () => {
+    await logout();
     navigate("/login");
   };
 
-  const handleNewChat = async () => {
-    const username = prompt("Enter exact username to chat with:");
-    if (username) {
-      try {
-        const { data: usersData } = await api.get(
-          `/users/search?q=${username}`,
-        );
-        const foundUser = usersData.users.find(
-          (u: any) => u.username === username,
-        );
-        if (!foundUser) {
-          alert("User not found!");
-          return;
-        }
-        const { data } = await api.post("/conversations", {
-          participantId: foundUser.id,
-        });
-        navigate(`/c/${data.conversationId}`);
-        setIsMobileOpen(false);
-      } catch (err: any) {
-        alert(err.response?.data?.error || "Failed to start conversation");
-      }
+  const handleStartChat = async (selectedIds: string[]) => {
+    if (selectedIds.length === 0) return;
+
+    // For now, E2EE usually handles 1-on-1 chats.
+    // If your app supports groups, adjust accordingly. We'll start a chat with the first selected user.
+    const participantId = selectedIds[0];
+    try {
+      const { data } = await api.post("/conversations", { participantId });
+      navigate(`/c/${data.conversationId}`);
+      setIsMobileOpen(false);
+      setIsNewChatModalOpen(false);
+    } catch (err: any) {
+      alert(err.response?.data?.error || "Failed to start conversation");
     }
   };
 
@@ -109,7 +184,7 @@ export default function ChatLayout() {
     c.participant?.username?.toLowerCase().includes(searchQuery.toLowerCase()),
   );
 
-  const SidebarContent = () => (
+  const sidebarContent = (
     <div className="flex border-r flex-col h-full bg-background text-foreground">
       <div className="p-4 flex justify-between items-center">
         <div className="flex items-center gap-2 text-primary">
@@ -143,7 +218,7 @@ export default function ChatLayout() {
                   <MotionButton
                     variant="ghost"
                     size="icon"
-                    onClick={handleNewChat}
+                    onClick={() => setIsNewChatModalOpen(true)}
                   >
                     <Plus className="w-5 h-5" />
                   </MotionButton>
@@ -216,6 +291,10 @@ export default function ChatLayout() {
               const isActive = conversationId === conv.id;
               const unreadCount = conv.unreadCount || 0;
               const username = conv.participant?.username || "Unknown";
+              const participantId = conv.participant?.id;
+              const isOnline = participantId
+                ? onlineUsers.has(participantId)
+                : false;
 
               return (
                 <motion.div key={conv.id} variants={listItemVariants}>
@@ -241,8 +320,7 @@ export default function ChatLayout() {
 
                     <Avatar size="md">
                       <AvatarFallback name={username} />
-                      <AvatarOnlineIndicator isOnline={true} />{" "}
-                      {/* Mock online state */}
+                      <AvatarOnlineIndicator isOnline={isOnline} />
                     </Avatar>
 
                     <div className="flex-1 min-w-0">
@@ -262,7 +340,8 @@ export default function ChatLayout() {
                       <div className="flex justify-between items-center gap-2">
                         <p className="text-sm text-muted-foreground truncate">
                           {conv.lastMessage
-                            ? "Encrypted message"
+                            ? lastMessagePreviews[conv.id] ||
+                              "Encrypted message"
                             : "No messages yet"}
                         </p>
                         <AnimatePresence>
@@ -276,7 +355,7 @@ export default function ChatLayout() {
                                 stiffness: 400,
                                 damping: 18,
                               }}
-                              className="bg-primary text-primary-foreground shrink-0 rounded-full h-5 min-w-5 px-1.5 flex items-center justify-center text-[10px]"
+                              className="bg-primary aspect-square text-primary-foreground shrink-0 rounded-full h-5 min-w-5 p-1.5 flex items-center justify-center text-[10px]"
                             >
                               {unreadCount}
                             </MotionBadge>
@@ -310,18 +389,18 @@ export default function ChatLayout() {
             className="p-0 w-[300px] border-r-[rgba(255,255,255,0.06)] bg-background"
           >
             <SheetTitle className="sr-only">Navigation Menu</SheetTitle>
-            <SidebarContent />
+            {sidebarContent}
           </SheetContent>
         </Sheet>
       </div>
 
       {/* Desktop Sidebar */}
       <div className="hidden md:flex flex-col w-[240px] lg:w-[var(--sidebar-width)] border-r border-[rgba(255,255,255,0.06)] shrink-0 bg-background">
-        <SidebarContent />
+        {sidebarContent}
       </div>
 
       {/* Main Content */}
-      <div className="flex-1 flex flex-col min-w-0 bg-background relative">
+      <div className="flex-1 flex flex-col min-w-0 bg-background relative h-full">
         {/* Mobile Header Toggle */}
         <div className="md:hidden absolute top-4 left-4 z-20">
           {!conversationId && (
@@ -343,12 +422,19 @@ export default function ChatLayout() {
             initial="initial"
             animate="animate"
             exit="exit"
-            className="flex-1 flex flex-col h-full"
+            className="flex-1 flex flex-col min-h-0 h-full overflow-hidden"
           >
             <Outlet />
           </motion.div>
         </AnimatePresence>
       </div>
+
+      <NewChatModal
+        isOpen={isNewChatModalOpen}
+        onClose={() => setIsNewChatModalOpen(false)}
+        contacts={availableUsers || []}
+        onStartChat={handleStartChat}
+      />
     </div>
   );
 }

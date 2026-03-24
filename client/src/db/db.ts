@@ -61,6 +61,10 @@ export interface MessageRecord {
   plaintext: string;
   timestamp: number;
   status: "pending" | "sending" | "sent" | "delivered" | "read" | "error";
+  decryptedAt?: number;
+  ciphertextHash?: string;
+  replyToId?: string;
+  reactions?: Record<string, string[]>; // emoji -> array of userIds
 }
 
 export class AppDB extends Dexie {
@@ -89,6 +93,26 @@ export class AppDB extends Dexie {
       sessions: "&conversationId, updatedAt",
       skippedKeys: "[conversationId+ratchetKey+messageIndex]",
       messages: "++id, &messageId, conversationId, timestamp, status",
+    });
+
+    this.version(3).stores({
+      identityKeys: "++id, userId",
+      preKeys: "++id, keyId, used",
+      signedPreKeys: "++id, keyId, createdAt",
+      sessions: "&conversationId, updatedAt",
+      skippedKeys: "[conversationId+ratchetKey+messageIndex]",
+      messages:
+        "++id, &messageId, conversationId, timestamp, status, ciphertextHash",
+    });
+
+    this.version(4).stores({
+      identityKeys: "++id, userId",
+      preKeys: "++id, keyId, used",
+      signedPreKeys: "++id, keyId, createdAt",
+      sessions: "&conversationId, updatedAt",
+      skippedKeys: "[conversationId+ratchetKey+messageIndex]",
+      messages:
+        "++id, &messageId, conversationId, timestamp, status, ciphertextHash, replyToId",
     });
   }
 }

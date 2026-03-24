@@ -144,18 +144,25 @@ export const usersRouter = Router();
 usersRouter.get("/search", requireAuth, async (req, res) => {
   try {
     const q = req.query.q as string;
-    if (!q || q.length < 3) {
-      return res.json({ users: [] });
-    }
+    const currentUserId = (req as any).user.id;
 
-    const users = await prisma.user.findMany({
-      where: {
+    let whereClause = {};
+    if (q && q.length > 0) {
+      whereClause = {
         username: {
           contains: q,
           mode: "insensitive",
         },
+      };
+    }
+
+    // Don't include the current user in results
+    const users = await prisma.user.findMany({
+      where: {
+        ...whereClause,
+        id: { not: currentUserId },
       },
-      take: 10,
+      take: 20,
       select: {
         id: true,
         username: true,

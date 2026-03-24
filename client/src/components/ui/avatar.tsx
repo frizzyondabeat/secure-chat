@@ -1,9 +1,9 @@
-"use client"
+"use client";
 
-import { Avatar as AvatarPrimitive } from "@base-ui/react/avatar"
-import { motion, AnimatePresence } from "motion/react"
+import { Avatar as AvatarPrimitive } from "@base-ui/react/avatar";
+import { motion } from "motion/react";
 
-import { cn } from "@/lib/utils"
+import { cn } from "@/lib/utils";
 
 // Hash function for gradient colors
 const stringToColorHash = (str: string) => {
@@ -14,7 +14,7 @@ const stringToColorHash = (str: string) => {
   const h1 = Math.abs(hash) % 360;
   const h2 = (Math.abs(hash) + 40) % 360;
   return `linear-gradient(135deg, hsl(${h1}, 70%, 50%), hsl(${h2}, 70%, 40%))`;
-}
+};
 
 // Generate initials
 const getInitials = (name: string) => {
@@ -24,14 +24,14 @@ const getInitials = (name: string) => {
     .join("")
     .substring(0, 2)
     .toUpperCase();
-}
+};
 
 function Avatar({
   className,
   size = "md",
   ...props
 }: AvatarPrimitive.Root.Props & {
-  size?: "sm" | "md" | "lg" | "xl"
+  size?: "sm" | "md" | "lg" | "xl";
 }) {
   return (
     <AvatarPrimitive.Root
@@ -43,11 +43,11 @@ function Avatar({
         size === "md" && "size-11", // 44px
         size === "lg" && "size-14", // 56px
         size === "xl" && "size-20", // 80px
-        className
+        className,
       )}
       {...props}
     />
-  )
+  );
 }
 
 function AvatarImage({ className, ...props }: AvatarPrimitive.Image.Props) {
@@ -56,11 +56,11 @@ function AvatarImage({ className, ...props }: AvatarPrimitive.Image.Props) {
       data-slot="avatar-image"
       className={cn(
         "aspect-square size-full rounded-full object-cover",
-        className
+        className,
       )}
       {...props}
     />
-  )
+  );
 }
 
 function AvatarFallback({
@@ -69,40 +69,37 @@ function AvatarFallback({
   ...props
 }: AvatarPrimitive.Fallback.Props & { name?: string }) {
   const gradient = name ? stringToColorHash(name) : undefined;
-  
+
   return (
     <AvatarPrimitive.Fallback
       data-slot="avatar-fallback"
       className={cn(
         "flex size-full items-center justify-center rounded-full bg-muted text-white font-semibold",
-        className
+        className,
       )}
       style={gradient ? { background: gradient } : undefined}
       {...props}
     >
       {name ? getInitials(name) : props.children}
     </AvatarPrimitive.Fallback>
-  )
+  );
 }
 
 function AvatarOnlineIndicator({ isOnline }: { isOnline: boolean }) {
   return (
-    <AnimatePresence>
-      {isOnline && (
-        <motion.span
-          initial={{ scale: 0, opacity: 0 }}
-          animate={{ scale: 1, opacity: 1, transition: { type: 'spring', stiffness: 400, damping: 20 } }}
-          exit={{ scale: 0, opacity: 0 }}
-          className="absolute right-0 bottom-0 z-10 size-2.5 rounded-full bg-success ring-2 ring-background"
-        />
+    <motion.span
+      initial={{ scale: 0, opacity: 0 }}
+      animate={{
+        scale: 1,
+        opacity: 1,
+        transition: { type: "spring", stiffness: 400, damping: 20 },
+      }}
+      className={cn(
+        "absolute right-0 bottom-0 z-10 size-2.5 rounded-full ring-2 ring-background transition-colors duration-300",
+        isOnline ? "bg-green-500" : "bg-gray-400 dark:bg-gray-600",
       )}
-    </AnimatePresence>
-  )
+    />
+  );
 }
 
-export {
-  Avatar,
-  AvatarImage,
-  AvatarFallback,
-  AvatarOnlineIndicator,
-}
+export { Avatar, AvatarImage, AvatarFallback, AvatarOnlineIndicator };

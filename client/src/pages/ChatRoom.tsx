@@ -1,10 +1,11 @@
 import { useEffect, useState, useRef } from "react";
 import { useParams, Link } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/axios";
 import { QUERY_KEYS } from "@/lib/query-keys";
 import { socket } from "@/lib/socket";
 import { useAuthStore } from "@/store/auth.store";
+import { useChatStore } from "@/store/chat.store";
 import { db } from "@/db/db";
 import {
   decryptMessageForConversation,
@@ -12,20 +13,45 @@ import {
 } from "@/crypto/e2ee";
 import { motion, AnimatePresence } from "motion/react";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { Textarea } from "@/components/ui/textarea";
 import { Skeleton } from "@/components/ui/skeleton";
 import { MotionButton } from "@/components/ui/button";
-import { Info, ArrowUp, ChevronLeft } from "lucide-react";
+import { Info, ArrowUp, ChevronLeft, Smile, X } from "lucide-react";
 import { MessageBubble } from "@/components/chat/message-bubble";
+import EmojiPicker, { Theme, EmojiStyle } from "emoji-picker-react";
+
+export function parseMessagePayload(rawText: string) {
+  if (!rawText) return { text: "", replyToId: undefined };
+  try {
+    if (rawText.startsWith("{") && rawText.endsWith("}")) {
+      const parsed = JSON.parse(rawText);
+      if (parsed.text !== undefined) {
+        return { text: parsed.text, replyToId: parsed.replyToId };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return { text: rawText, replyToId: undefined };
+}
 
 export default function ChatRoom() {
   const { conversationId } = useParams();
   const cid = conversationId ?? "";
   const [input, setInput] = useState("");
   const [isRemoteTyping, setIsRemoteTyping] = useState(false);
+  const [replyingTo, setReplyingTo] = useState<any>(null);
+  const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+
+  const queryClient = useQueryClient();
   const typingTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const user = useAuthStore((s) => s.user);
+
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  const scrollToBottom = () => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  };
 
   const { data: conversation } = useQuery({
     queryKey: QUERY_KEYS.CONVERSATION(cid),
@@ -55,7 +81,10 @@ export default function ChatRoom() {
         .equals(cid)
         .toArray();
 
-      // Create a map of server message IDs for fast lookup
+      // Create maps for fast lookup
+      const localMessageMap = new Map(
+        localMessages.map((m) => [m.messageId, m]),
+      );
       const serverMessageIds = new Set(asc.map((m) => m.id));
 
       // Find local messages (like optimistic ones) that aren't from the server yet
@@ -67,10 +96,28 @@ export default function ChatRoom() {
 
       const out: any[] = [];
 
-      // Add server messages
+      // Process server messages
       for (const msg of asc) {
         const rawCiphertext: string = msg.ciphertext;
+        const cached = localMessageMap.get(msg.id);
 
+        // CRITICAL: Check cache FIRST before ANY decryption attempt
+        // If we have a successfully decrypted message, use it
+        if (
+          cached &&
+          cached.plaintext &&
+          cached.decryptedAt &&
+          !cached.plaintext.startsWith("[")
+        ) {
+          out.push({
+            ...msg,
+            plaintext: cached.plaintext,
+            status: msg.status || cached.status,
+          });
+          continue;
+        }
+
+        // Handle legacy "encrypted(...)" format
         if (
           typeof rawCiphertext === "string" &&
           rawCiphertext.startsWith("encrypted(")
@@ -84,14 +131,13 @@ export default function ChatRoom() {
             plaintext,
             timestamp: new Date(msg.timestamp).getTime(),
             status: msg.status,
+            decryptedAt: Date.now(),
           } as any);
-          out.push({
-            ...msg,
-            plaintext,
-          });
+          out.push({ ...msg, plaintext });
           continue;
         }
 
+        // Handle unsupported formats
         if (
           typeof rawCiphertext === "string" &&
           !rawCiphertext.startsWith("dr1:") &&
@@ -105,43 +151,36 @@ export default function ChatRoom() {
             plaintext,
             timestamp: new Date(msg.timestamp).getTime(),
             status: msg.status,
+            decryptedAt: Date.now(),
           } as any);
-          out.push({
-            ...msg,
-            plaintext,
-          });
+          out.push({ ...msg, plaintext });
           continue;
         }
 
-        const cached = await db.messages
-          .where("messageId")
-          .equals(msg.id)
-          .first();
+        // For sender's own messages - they can't decrypt their own ciphertext
+        // The plaintext should be cached from when they sent it
+        if (msg.senderId === user.id) {
+          if (cached && cached.plaintext && !cached.plaintext.startsWith("[")) {
+            out.push({ ...msg, plaintext: cached.plaintext });
+          } else {
+            out.push({ ...msg, plaintext: "[Encrypted Message]" });
+          }
+          continue;
+        }
 
-        // If we ALREADY have this exact message ID in Dexie, trust the plaintext we have
-        if (
-          cached &&
-          cached.plaintext &&
-          cached.plaintext !== "[Unable to decrypt]"
-        ) {
+        // If we have a cached result (even error), don't re-attempt decryption
+        // unless it's a failed decryption that might succeed with session recovery
+        if (cached && cached.decryptedAt) {
           out.push({
             ...msg,
             plaintext: cached.plaintext,
+            status: msg.status || cached.status,
           });
           continue;
         }
 
+        // Attempt decryption for received messages only
         try {
-          // If I am the sender, I should NOT try to decrypt my own message payload using E2EE
-          // It should already be cached in Dexie via handleSend.
-          if (msg.senderId === user.id) {
-            out.push({
-              ...msg,
-              plaintext: "[Waiting for sync...]", // Fallback if the local device cleared its cache but sees its own message
-            });
-            continue;
-          }
-
           const plaintext = await decryptMessageForConversation({
             conversationId: cid,
             myUserId: user.id,
@@ -156,24 +195,37 @@ export default function ChatRoom() {
             plaintext,
             timestamp: new Date(msg.timestamp).getTime(),
             status: msg.status,
+            decryptedAt: Date.now(),
           } as any);
 
-          out.push({
-            ...msg,
-            plaintext,
-          });
+          out.push({ ...msg, plaintext });
         } catch (e: any) {
           const reason = typeof e?.message === "string" ? e.message : "";
-          const plaintext =
+          let plaintext: string;
+
+          if (
             reason.includes("Missing prekey data") ||
             reason.includes("Session missing")
-              ? "[Cannot decrypt old messages. Send a new message to re-establish E2EE.]"
-              : "[Unable to decrypt]";
+          ) {
+            plaintext = "[Cannot decrypt old message]";
+          } else if (reason.includes("Header decryption failed")) {
+            plaintext = "[Unable to decrypt]";
+          } else {
+            plaintext = "[Unable to decrypt]";
+          }
 
-          out.push({
-            ...msg,
+          // Cache the failed decryption to prevent repeated attempts
+          await db.messages.put({
+            conversationId: cid,
+            messageId: msg.id,
+            senderId: msg.senderId,
             plaintext,
-          });
+            timestamp: new Date(msg.timestamp).getTime(),
+            status: msg.status,
+            decryptedAt: Date.now(),
+          } as any);
+
+          out.push({ ...msg, plaintext });
         }
       }
 
@@ -189,10 +241,20 @@ export default function ChatRoom() {
         });
       }
 
-      // Sort combined array by timestamp ascending (or descending initially if needed)
-      const sorted = out.sort((a, b) => a.timestamp - b.timestamp);
+      // Sort combined array by timestamp ascending
+      const sorted = out.sort((a, b) => {
+        const timeA =
+          typeof a.timestamp === "number"
+            ? a.timestamp
+            : new Date(a.timestamp).getTime();
+        const timeB =
+          typeof b.timestamp === "number"
+            ? b.timestamp
+            : new Date(b.timestamp).getTime();
+        return timeA - timeB;
+      });
 
-      const uniqueMessages = [];
+      const uniqueMessages: any[] = [];
       const seenMessageIds = new Set();
       const mySeenPayloads = new Set();
 
@@ -220,10 +282,24 @@ export default function ChatRoom() {
       }
 
       // Return in chronological order
-      return uniqueMessages.sort((a, b) => a.timestamp - b.timestamp);
+      return uniqueMessages.sort((a, b) => {
+        const timeA =
+          typeof a.timestamp === "number"
+            ? a.timestamp
+            : new Date(a.timestamp).getTime();
+        const timeB =
+          typeof b.timestamp === "number"
+            ? b.timestamp
+            : new Date(b.timestamp).getTime();
+        return timeA - timeB;
+      });
     },
     enabled: !!cid,
   });
+
+  useEffect(() => {
+    scrollToBottom();
+  }, [messages, isRemoteTyping]);
 
   useEffect(() => {
     if (!cid) return;
@@ -244,14 +320,20 @@ export default function ChatRoom() {
     socket.on("receiveMessage", handleReceiveMessage);
     socket.on("typing", handleTyping);
 
-    // Mark as read when entering room
-    api.post(`/messages/${cid}/read`).catch(console.error);
+    // Mark as read when entering room and update sidebar
+    api
+      .post(`/messages/${cid}/read`)
+      .then(() => {
+        // Invalidate conversations to update unread count in sidebar
+        queryClient.invalidateQueries({ queryKey: QUERY_KEYS.CONVERSATIONS });
+      })
+      .catch(console.error);
 
     return () => {
       socket.off("receiveMessage", handleReceiveMessage);
       socket.off("typing", handleTyping);
     };
-  }, [cid, refetch, user?.id]);
+  }, [cid, refetch, user?.id, queryClient]);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setInput(e.target.value);
@@ -271,14 +353,23 @@ export default function ChatRoom() {
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    const plaintextToStore = input.trim();
-    if (!plaintextToStore || !cid) return;
+    const textToStore = input.trim();
+    if (!textToStore || !cid) return;
     if (!user?.id) return;
     const recipientId = conversation?.participant?.id;
     if (!recipientId) return;
 
+    // Build the JSON payload for E2E
+    const payloadObject = {
+      text: textToStore,
+      ...(replyingTo && { replyToId: replyingTo.id }),
+    };
+    const plaintextToStore = JSON.stringify(payloadObject);
+
     // Clear input immediately so the UI feels responsive
     setInput("");
+    setReplyingTo(null);
+    setShowEmojiPicker(false);
 
     // Clear typing indicators
     socket.emit("typing", { conversationId: cid, isTyping: false });
@@ -286,16 +377,18 @@ export default function ChatRoom() {
 
     // Generate a temporary unique ID for optimistic UI
     const tempMessageId = `temp-${Date.now()}`;
+    const sendTimestamp = Date.now();
 
     try {
-      // 1. Instantly write to Dexie as "sending"
+      // 1. Instantly write to Dexie as "sending" with decryptedAt to mark it as plaintext source
       await db.messages.put({
         conversationId: cid,
         messageId: tempMessageId,
         senderId: user.id,
         plaintext: plaintextToStore,
-        timestamp: Date.now(),
+        timestamp: sendTimestamp,
         status: "sending",
+        decryptedAt: sendTimestamp,
       } as any);
 
       // Force UI to show the sending bubble
@@ -309,45 +402,90 @@ export default function ChatRoom() {
         plaintext: plaintextToStore,
       });
 
+      // Check if socket is connected
+      if (!socket.connected) {
+        console.log("Socket disconnected, queueing message for later");
+        // Add to offline queue
+        useChatStore.getState().enqueueMessage({
+          id: tempMessageId,
+          conversationId: cid,
+          ciphertext,
+          plaintext: plaintextToStore,
+          senderId: user.id,
+          timestamp: sendTimestamp,
+          retryCount: 0,
+        });
+        // Keep status as "sending" - will be processed on reconnect
+        refetch();
+        return;
+      }
+
       const payload = {
         conversationId: cid,
         ciphertext,
-        timestamp: Date.now(),
+        timestamp: sendTimestamp,
       };
 
-      // 3. Emit via socket
-      socket.emit("sendMessage", payload, async (response: any) => {
-        if (response && response.success && response.messageId) {
-          // Replace temp message with actual server confirmed message
-          await db.messages.delete(tempMessageId);
-          // Wait briefly to allow the optimistic query deduplication to resolve cleanly
-          await db.messages.put({
-            conversationId: cid,
-            messageId: response.messageId,
-            senderId: user.id,
-            plaintext: plaintextToStore,
-            timestamp: Date.now(),
-            status: "sent",
-          } as any);
-          refetch();
-        } else {
-          // Mark as error if server rejected it
-          await db.messages.update(tempMessageId, { status: "error" });
-          refetch();
-        }
+      // 3. Emit via socket with timeout handling
+      const sendPromise = new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          reject(new Error("Socket timeout"));
+        }, 10000);
+
+        socket.emit("sendMessage", payload, async (response: any) => {
+          clearTimeout(timeout);
+          if (response && response.success && response.messageId) {
+            // Replace temp message with actual server confirmed message
+            await db.messages.where("messageId").equals(tempMessageId).delete();
+            // Store with decryptedAt so we know we have the plaintext source
+            await db.messages.put({
+              conversationId: cid,
+              messageId: response.messageId,
+              senderId: user.id,
+              plaintext: plaintextToStore,
+              timestamp: sendTimestamp,
+              status: "sent",
+              decryptedAt: sendTimestamp,
+            } as any);
+            refetch();
+            resolve();
+          } else {
+            reject(new Error("Server rejected message"));
+          }
+        });
       });
+
+      try {
+        await sendPromise;
+      } catch (sendErr) {
+        console.log("Send failed, queueing for retry:", sendErr);
+        // Add to offline queue for retry
+        useChatStore.getState().enqueueMessage({
+          id: tempMessageId,
+          conversationId: cid,
+          ciphertext,
+          plaintext: plaintextToStore,
+          senderId: user.id,
+          timestamp: sendTimestamp,
+          retryCount: 0,
+        });
+        refetch();
+      }
     } catch (err) {
-      console.error("Encryption or send failed:", err);
-      // Mark as error if encryption failed
-      await db.messages.update(tempMessageId, { status: "error" });
+      console.error("Encryption failed:", err);
+      // Mark as error if encryption failed (can't queue without ciphertext)
+      await db.messages
+        .where("messageId")
+        .equals(tempMessageId)
+        .modify({ status: "error" });
       refetch();
     }
   };
 
   return (
-    <div className="flex flex-col h-full bg-background relative">
+    <div className="flex flex-col h-full bg-background relative overflow-hidden min-h-0 w-full">
       {/* Header */}
-      <div className="px-4 py-2 border-b border-border bg-background/80 backdrop-blur-md z-10 flex items-center justify-between sticky top-0 h-14">
+      <div className="px-4 py-2 border-b border-border bg-background/80 backdrop-blur-md z-10 flex items-center justify-between shrink-0 h-14 w-full">
         <Link
           to="/"
           className="text-primary hover:text-primary/80 flex items-center -ml-2"
@@ -380,8 +518,11 @@ export default function ChatRoom() {
       </div>
 
       {/* Message List */}
-      <ScrollArea className="flex-1 px-4 py-6">
-        <div className="flex flex-col max-w-3xl mx-auto pb-4">
+      <div className="flex-1 overflow-y-auto overflow-x-hidden bg-background min-h-0 relative z-0">
+        <div className="flex flex-col min-h-full max-w-3xl mx-auto w-full px-4 py-6">
+          {/* Spacer to push messages to bottom when few messages */}
+          <div className="flex-grow" />
+
           {isMessagesLoading ? (
             <div className="space-y-6">
               {[1, 2, 3].map((i) => (
@@ -399,22 +540,43 @@ export default function ChatRoom() {
             <AnimatePresence initial={false}>
               {messages.map((msg: any, i: number) => {
                 const isMine = msg.senderId === user?.id;
-                const displayText = msg.plaintext ?? "[Encrypted]";
                 const prevMsg = i > 0 ? messages[i - 1] : null;
                 const isConsecutive =
                   prevMsg &&
                   prevMsg.senderId === msg.senderId &&
                   msg.timestamp - prevMsg.timestamp < 60000;
 
+                const parsedPayload = parseMessagePayload(msg.plaintext);
+                const actualText = parsedPayload.text || "[Encrypted]";
+                const replyToMessage = parsedPayload.replyToId
+                  ? messages.find((m: any) => m.id === parsedPayload.replyToId)
+                  : undefined;
+
                 return (
                   <MessageBubble
                     key={msg.id}
                     id={msg.id}
                     isMine={isMine}
-                    text={displayText}
+                    text={actualText}
                     timestamp={msg.timestamp}
                     status={msg.status}
                     isConsecutive={isConsecutive}
+                    replyToMessage={replyToMessage}
+                    onReply={() => setReplyingTo(msg)}
+                    onRetry={() => {
+                      if (
+                        msg.status === "error" &&
+                        msg.plaintext &&
+                        msg.id.toString().startsWith("temp-")
+                      ) {
+                        setInput(actualText);
+                        db.messages
+                          .where("messageId")
+                          .equals(msg.id)
+                          .delete()
+                          .then(() => refetch());
+                      }
+                    }}
                   />
                 );
               })}
@@ -422,50 +584,117 @@ export default function ChatRoom() {
           )}
 
           {/* Typing Indicator */}
+          <div className="shrink-0">
+            <AnimatePresence>
+              {isRemoteTyping && (
+                <motion.div
+                  initial={{ opacity: 0, y: 10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{
+                    opacity: 0,
+                    scale: 0.9,
+                    transition: { duration: 0.15 },
+                  }}
+                  className="flex justify-start mt-3"
+                >
+                  <div className="bg-[var(--bubble-received)] text-foreground rounded-2xl rounded-bl-sm px-4 py-3 flex items-center gap-1.5 h-10 w-16">
+                    {[0, 1, 2].map((i) => (
+                      <motion.div
+                        key={i}
+                        className="w-1.5 h-1.5 bg-muted-foreground rounded-full"
+                        animate={{ y: [0, -6, 0] }}
+                        transition={{
+                          repeat: Infinity,
+                          duration: 0.6,
+                          delay: i * 0.15,
+                          ease: "easeInOut",
+                        }}
+                      />
+                    ))}
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </div>
+          <div ref={messagesEndRef} className="h-4" />
+        </div>
+      </div>
+
+      {/* Input Area */}
+      <div className="shrink-0 p-3 bg-background/80 backdrop-blur-xl border-t border-border w-full z-10 relative mt-auto">
+        <form
+          className="flex flex-col gap-2 max-w-3xl mx-auto relative"
+          onSubmit={(e) => {
+            e.preventDefault();
+            handleSend(e);
+          }}
+        >
+          {/* Reply Preview */}
           <AnimatePresence>
-            {isRemoteTyping && (
+            {replyingTo && (
               <motion.div
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{
-                  opacity: 0,
-                  scale: 0.9,
-                  transition: { duration: 0.15 },
-                }}
-                className="flex justify-start mt-3"
+                initial={{ opacity: 0, height: 0, marginBottom: 0 }}
+                animate={{ opacity: 1, height: "auto", marginBottom: 4 }}
+                exit={{ opacity: 0, height: 0, marginBottom: 0 }}
+                className="overflow-hidden"
               >
-                <div className="bg-[var(--bubble-received)] text-foreground rounded-2xl rounded-bl-sm px-4 py-3 flex items-center gap-1.5 h-10 w-16">
-                  {[0, 1, 2].map((i) => (
-                    <motion.div
-                      key={i}
-                      className="w-1.5 h-1.5 bg-muted-foreground rounded-full"
-                      animate={{ y: [0, -6, 0] }}
-                      transition={{
-                        repeat: Infinity,
-                        duration: 0.6,
-                        delay: i * 0.15,
-                        ease: "easeInOut",
-                      }}
-                    />
-                  ))}
+                <div className="bg-muted/50 rounded-xl p-3 flex items-start justify-between relative">
+                  <div className="flex flex-col gap-1 overflow-hidden pr-6 border-l-4 border-primary pl-3">
+                    <span className="text-xs font-semibold text-primary">
+                      Replying to{" "}
+                      {replyingTo.senderId === user?.id
+                        ? "yourself"
+                        : conversation?.participant?.username || "user"}
+                    </span>
+                    <span className="text-sm text-muted-foreground truncate">
+                      {parseMessagePayload(replyingTo.plaintext).text}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setReplyingTo(null)}
+                    className="text-muted-foreground hover:text-foreground absolute right-2 top-2 p-1 rounded-full bg-background/50 hover:bg-background/80 transition-colors"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
                 </div>
               </motion.div>
             )}
           </AnimatePresence>
-        </div>
-      </ScrollArea>
 
-      {/* Input Area */}
-      <div className="p-3 bg-background/80 backdrop-blur-xl border-t border-border">
-        <form
-          className="flex items-end gap-2 max-w-3xl mx-auto"
-          onSubmit={(e) => {
-            e.preventDefault();
-            // Allow submission on Enter without shift
-            handleSend(e);
-          }}
-        >
-          <div className="relative flex-1 flex items-end bg-muted border border-border/50 rounded-3xl p-1 shadow-sm">
+          {/* Emoji Picker Popover */}
+          <AnimatePresence>
+            {showEmojiPicker && (
+              <motion.div
+                initial={{ opacity: 0, y: 10, scale: 0.95 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 10, scale: 0.95 }}
+                className="absolute bottom-[calc(100%+12px)] left-0 z-50 shadow-xl rounded-xl border border-border overflow-hidden"
+              >
+                <EmojiPicker
+                  onEmojiClick={(emojiData) => {
+                    setInput((prev) => prev + emojiData.emoji);
+                  }}
+                  autoFocusSearch={false}
+                  theme={Theme.AUTO}
+                  emojiStyle={EmojiStyle.APPLE}
+                  lazyLoadEmojis={true}
+                  searchPlaceHolder="Search emojis..."
+                />
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          <div className="relative flex-1 flex items-end bg-muted border border-border/50 rounded-[22px] p-1 shadow-sm min-h-[44px]">
+            <div className="flex items-center self-end h-[36px] pl-1">
+              <button
+                type="button"
+                onClick={() => setShowEmojiPicker(!showEmojiPicker)}
+                className="p-1.5 text-muted-foreground hover:text-foreground transition-colors rounded-full flex items-center justify-center"
+              >
+                <Smile className="w-5 h-5" />
+              </button>
+            </div>
             <Textarea
               value={input}
               onChange={(e) => handleInputChange(e as any)}
@@ -476,7 +705,7 @@ export default function ChatRoom() {
                 }
               }}
               placeholder="iMessage"
-              className="min-h-[32px] max-h-[120px] resize-none bg-transparent border-none focus-visible:ring-0 px-3 py-1.5 scrollbar-thin text-[15px]"
+              className="min-h-[36px] max-h-[120px] resize-none bg-transparent border-none focus-visible:ring-0 px-2 py-[7px] scrollbar-thin text-[15px] flex-1 mb-0.5"
               rows={1}
             />
             <AnimatePresence>
@@ -489,13 +718,13 @@ export default function ChatRoom() {
                     transition: { type: "spring", stiffness: 400, damping: 20 },
                   }}
                   exit={{ opacity: 0, scale: 0.5 }}
-                  className="shrink-0 mr-1 mb-1"
+                  className="shrink-0 flex items-center self-end h-[36px] pr-1"
                 >
                   <MotionButton
                     type="submit"
                     variant="send"
                     size="icon"
-                    className="h-7 w-7 rounded-full bg-primary hover:bg-primary/90 text-primary-foreground flex items-center justify-center p-0"
+                    className="h-[28px] w-[28px] rounded-full bg-primary hover:bg-primary/90 text-primary-foreground flex items-center justify-center p-0"
                     disabled={!input.trim()}
                     onClick={(e) => {
                       e.preventDefault();
